@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Muse Glimmer 30B — architecture explorer</title>
+<meta name="description" content="Interactive 3D architecture explorer for Meta's Muse-Glimmer-30B: dense 52-layer VLM, 3:1 SWA/NoPE-global attention, ViT-G/14 perception encoder, DFlash speculative decoding." />
+<style>
+  html,body{margin:0;padding:0;background:#070A12;height:100%;overflow:hidden}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<noscript><div style="color:#EDEBE3;font-family:monospace;padding:2em">This explorer needs JavaScript.</div></noscript>
+
+<!-- Three.js r128 (UMD global). For fully-offline use, download three.min.js next to this file
+     and change src to "./three.min.js". -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+<script type="module">
+/* ============================================================================
+   MUSE GLIMMER 30B — architecture explorer, "ink & instrument" family style
+   ----------------------------------------------------------------------------
+   Zero-build single file: Preact + htm imported inline from CDN, Three.js r128
+   from cdnjs, no bundler, no npm. Drop on GitHub Pages as-is.
+
+   Retargeted from the Laguna S explorer to meta-models/Muse-Glimmer-30B —
+   which is the OPPOSITE animal: a fully DENSE 52-layer decoder (no MoE, no
+   experts, no router) with a second tower bolted on: a ~1.85B ViT-G/14
+   perception encoder feeding visual tokens through a projector into the
+   text sequence. Plus a DFlash block-diffusion drafter for speculation.
+
+   All numbers derive verbatim from the HF config.json:
+     hidden 6656 · 52 layers · vocab 202048 (200k BPE + 2048 special)
+     heads 32 Q / 2 KV (GQA 16:1) · head_dim 128 · FFN SwiGLU 19968
+     attention: [SWA,SWA,SWA,GLOBAL] repeating → global at i%4==3 (13 layers)
+     SWA window 2048 · RoPE θ=500k on SWA layers ONLY — globals are NoPE
+     (layer_rope_theta lists 0 at every full_attention position)
+     final_logit_softcapping 20 · qk_scale_factor 3.87
+     output_multiplier 0.19611613 ≈ 1/√26 · ctx 131072 · untied embeddings
+     vision: 50L × 1536 wide ViT-G/14, GELU MLP 8960, 16 heads, patch 14,
+     patch_temporal 2, pos grid 32×32, merge 2, RoPE θ=10k, same 3:1 rhythm
+     projector: 6144 → 4096 → 6656 (GELU)
+   Model card: ~29.6B total. Reconstructed from enumerable config tensors:
+   ~28.35B — the gap (biases / sandwich norms hinted by post_norm_eps /
+   unlisted glue) is surfaced honestly in the overview, never hidden.
+   Interaction + render engine carried over: crisp DOM labels, click-to-
+   expand, fat hit proxies, touch, responsive sheet, zero per-frame allocs.
+   Anti-flicker hardening: all label/tooltip DOM writes are change-gated,
+   React state only mutates on transitions, pixelRatio capped at 2.
+   ========================================================================== */
+import { html, render, useState, useRef, useEffect, useCallback } from "https://unpkg.com/htm@3.1.1/preact/standalone.module.js";
+
+const THREE = window.THREE;
+
+/* ---- design tokens: "glimmer" = iridescent instrument panel on deep navy --- */
+const T = {
+  bg: "#070A12", panel: "#0B0F1C", raised: "#111730", line: "#1E2440",
+  paper: "#EDEBE3", mut: "#98A0B8", faint: "#5A6180",
+  serif: "'Iowan Old Style','Palatino Linotype',Palatino,Georgia,serif",
+  mono: "ui-monospace,'SF Mono','Cascadia Code','JetBrains Mono',Menlo,Consolas,monospace",
+};
+const C = {
+  bg: T.bg, panel: T.panel,
+  embed: "#5FE0D4", head: "#8FB8FF",
+  local: "#57C8FF", global: "#FF7AC6", spine: "#FF7AC6",
+  ffn: "#F2B95C", norm: "#4AD18F", attn: "#6FA8FF",
+  vis: "#7CE8A8", patch: "#3FD9B4", proj: "#B9A6FF", draft: "#C77DFF",
+  dim: "#5A6180", accent: "#6FA8FF",
+};
+const CAT_COLOR = {
+  norm: C.norm, attn: C.attn, ffn: C.ffn,
+  embed: C.embed, head: C.head, vis: C.vis, patch: C.patch, proj: C.proj,
+};
+
+/* DATA-START ================================================================ */
+/* ---- Muse Glimmer config (verbatim from config.json — DO NOT EDIT) -------- */
+const CFG = {
+  hidden: 6656, layers: 52, vocab: 202048,
+  heads: 32, kv: 2, headDim: 128, inter: 19968,
+  swaWindow: 2048, ctx: 131072, ropeThetaLocal: 500000,
+  softcap: 20.0, qkScale: 3.87, outMult: 0.19611613513818404,
+  rmsEps: 1e-5, postNormEps: 1e-8,
+  bos: 200000, eos: 200001, imageTok: 200092, videoTok: 200091,
+  vis: { width: 1536, layers: 50, inter: 8960, heads: 16, headDim: 96,
+         patch: 14, temporal: 2, posH: 32, posW: 32, merge: 2,
+         maxTok: 4096, ropeTheta: 10000 },
+  projIn: 6144, projHidden: 4096,
+  draft: { layers: 5, block: 16, heads: 32, kv: 8, window: 2048,
+           taps: [1, 13, 25, 37, 49] },
+};
+/* [SWA,SWA,SWA,GLOBAL] repeating → full_attention at indices 3,7,…,51 */
+const isGlobalLayer = (i) => i % 4 === 3;
+/* vision layer_types: window×3 + full repeating, EXCEPT the tail: 48 is
+   window and 49 (the last) is full → 13 full-attention vision layers */
+const isVisFull = (i) => (i % 4 === 3) || i === CFG.vis.layers - 1;
+
+/* ---- precision: two release variants --------------------------------------- */
+/* K-Quant ≈ 4-bit weights + block scales ≈ 4.5 bit/param → 0.5625 B/param.
+   Quantization covers the 52 layers' big matmuls; embeddings, LM head, norms,
+   attention gates and the ENTIRE vision tower stay BF16 (the card's "leaves
+   headroom for the perception encoder" framing). */
+const KQ_BYTES = 0.5625;
+const BF16_BYTES = 2;
+const PREC = {
+  bf16: { label: "BF16", repo: "full-precision · 64 GB-class", c: "#8FB8FF" },
+  kq17: { label: "K-QUANT 4-bit", repo: "K-Quant-17GB · 24 GB envelope", c: "#7CE8A8" },
+};
+const bytesFor = (w, prec) => (prec === "kq17" && w.quant) ? KQ_BYTES : BF16_BYTES;
+
+/* ---- helpers --------------------------------------------------------------- */
+const prod = (d) => d.reduce((a, b) => a * b, 1);
+const grp = (n) => n.toLocaleString("en-US").replace(/,/g, " ");
+function fP(m) {
+  if (m >= 1000) return (m / 1000).toFixed(m >= 100000 ? 0 : 1) + "B";
+  if (m >= 1) return m.toFixed(1) + "M";
+  return (m * 1000).toFixed(0) + "K";
+}
+function W(n, dims, quant, cat, count = 1) {
+  const per = prod(dims);
+  return {
+    n, dims, quant, cat, count, color: CAT_COLOR[cat],
+    s: "[" + dims.map(grp).join(", ") + "]" + (count > 1 ? " ×" + count : ""),
+    rows: dims[0] || 1, cols: dims[1] || dims[0] || 1,
+    pM: (per * count) / 1e6,
+    dt: (p) => (p === "kq17" && quant) ? "KQ4" : "BF16",
+  };
+}
+
+/* ---- weight tables (derived from config — DO NOT EDIT) --------------------- */
+const H = CFG.hidden;      // 6656
+const QO = CFG.heads * CFG.headDim;   // 4096
+const KVO = CFG.kv * CFG.headDim;     // 256
+const ATTN = [
+  W("input_layernorm.weight", [H], false, "norm"),
+  W("self_attn.q_proj.weight", [QO, H], true, "attn"),
+  W("self_attn.k_proj.weight", [KVO, H], true, "attn"),
+  W("self_attn.v_proj.weight", [KVO, H], true, "attn"),
+  W("self_attn.o_proj.weight", [H, QO], true, "attn"),
+  W("self_attn.gate.weight  (per-head, gated attention)", [CFG.heads, H], false, "attn"),
+  W("post_attention_layernorm.weight", [H], false, "norm"),
+];
+const FFN = [
+  W("mlp.gate_proj.weight", [CFG.inter, H], true, "ffn"),
+  W("mlp.up_proj.weight", [CFG.inter, H], true, "ffn"),
+  W("mlp.down_proj.weight", [H, CFG.inter], true, "ffn"),
+];
+const EMBED = [
+  W("model.embed_tokens.weight", [CFG.vocab, H], false, "embed"),
+];
+const HEAD = [
+  W("model.norm.weight", [H], false, "norm"),
+  W("lm_head.weight", [CFG.vocab, H], false, "head"),
+];
+const VW = CFG.vis.width;  // 1536
+const VIT = [
+  W("vision.blocks.{0..49}.norm1.weight", [VW], false, "norm", CFG.vis.layers),
+  W("vision.blocks.{0..49}.attn.q_proj", [VW, VW], false, "vis", CFG.vis.layers),
+  W("vision.blocks.{0..49}.attn.k_proj", [VW, VW], false, "vis", CFG.vis.layers),
+  W("vision.blocks.{0..49}.attn.v_proj", [VW, VW], false, "vis", CFG.vis.layers),
+  W("vision.blocks.{0..49}.attn.o_proj", [VW, VW], false, "vis", CFG.vis.layers),
+  W("vision.blocks.{0..49}.norm2.weight", [VW], false, "norm", CFG.vis.layers),
+  W("vision.blocks.{0..49}.mlp.fc1 (GELU)", [CFG.vis.inter, VW], false, "vis", CFG.vis.layers),
+  W("vision.blocks.{0..49}.mlp.fc2", [VW, CFG.vis.inter], false, "vis", CFG.vis.layers),
+];
+const PATCH = [
+  W("vision.patch_embed.proj  (Conv 3×2×14×14)", [VW, 3 * CFG.vis.temporal * CFG.vis.patch * CFG.vis.patch], false, "patch"),
+  W("vision.pos_embed  (32×32 grid)", [CFG.vis.posH * CFG.vis.posW, VW], false, "patch"),
+];
+const PROJ = [
+  W("multi_modal_projector.linear_1.weight", [CFG.projHidden, CFG.projIn], false, "proj"),
+  W("multi_modal_projector.linear_2.weight", [H, CFG.projHidden], false, "proj"),
+];
+
+const LM_WS = [...ATTN, ...FFN];
+function weightsFor(arche) {
+  switch (arche) {
+    case "embed": return EMBED;
+    case "head": return HEAD;
+    case "lm_local": return LM_WS;
+    case "lm_global": return LM_WS;
+    case "vit": return VIT;
+    case "patch": return PATCH;
+    case "proj": return PROJ;
+    default: return [];   // drafter: separate artifact, spec-only inspector
+  }
+}
+const sum = (ws, k) => ws.reduce((a, w) => a + w[k], 0);
+const vramMB = (ws, prec) => ws.reduce((a, w) => a + w.pM * bytesFor(w, prec), 0);
+
+/* ---- layer model ----------------------------------------------------------- */
+function buildLayers() {
+  const L = [];
+  const mk = (t, label, arche, idx, extra = {}) => {
+    const ws = weightsFor(arche);
+    return { t, label, arche, idx, tp: sum(ws, "pM"), ...extra };
+  };
+  L.push(mk("embed", "Text Embedding", "embed", -1));
+  for (let i = 0; i < CFG.layers; i++) {
+    const glob = isGlobalLayer(i);
+    L.push(mk("lm", `Layer ${i} · Dense · ${glob ? "GLOBAL · NoPE" : "SWA 2048"}`,
+      glob ? "lm_global" : "lm_local", i, { global: glob, local: !glob }));
+  }
+  L.push(mk("head", "LM Head", "head", -1));
+  /* side entities (the second tower + drafter) */
+  L.push(mk("patch", "Patch + Position Embed", "patch", -1, { side: true }));
+  L.push(mk("vit", "Perception Encoder · ViT-G/14 ×50", "vit", -1, { side: true }));
+  L.push(mk("proj", "Multimodal Projector", "proj", -1, { side: true }));
+  L.push(mk("draft", "DFlash Drafter", "draft", -1, { side: true }));
+  return L;
+}
+const LAYERS = buildLayers();
+const STACK_N = 1 + CFG.layers + 1;            // embed + 52 + head = 54
+const PATCH_I = STACK_N, VIT_I = STACK_N + 1, PROJ_I = STACK_N + 2, DRAFT_I = STACK_N + 3;
+const LM_P = LAYERS.slice(0, STACK_N).reduce((a, l) => a + l.tp, 0);
+const VIS_P = LAYERS[PATCH_I].tp + LAYERS[VIT_I].tp + LAYERS[PROJ_I].tp;
+const TOTAL_P = LM_P + VIS_P;                  // drafter excluded (separate artifact)
+const GLOBAL_LAYERS = LAYERS.filter((l) => l.t === "lm" && l.global).length;   // 13
+const LOCAL_LAYERS = LAYERS.filter((l) => l.t === "lm" && l.local).length;     // 39
+const VRAM = {
+  bf16: LAYERS.reduce((a, l) => a + vramMB(weightsFor(l.arche), "bf16"), 0) / 1000,
+  kq17: LAYERS.reduce((a, l) => a + vramMB(weightsFor(l.arche), "kq17"), 0) / 1000,
+};
+/* KV cache at full context (BF16): per token·layer = kv·headDim·2(K,V)·2B = 1 KB.
+   SWA layers cap at the 2048-token window; globals pay full 131072. */
+const KV_PER_TOK_LAYER = CFG.kv * CFG.headDim * 2 * 2;                          // bytes
+const KV_FULL_GB = (GLOBAL_LAYERS * KV_PER_TOK_LAYER * CFG.ctx
+                  + LOCAL_LAYERS * KV_PER_TOK_LAYER * CFG.swaWindow) / 1e9;
+const KV_ALLGLOBAL_GB = (CFG.layers * KV_PER_TOK_LAYER * CFG.ctx) / 1e9;
+/* DATA-END ================================================================== */
+
+/* ---- math utils ------------------------------------------------------------ */
+const SNAP = 0.0005;
+const slerp = (c, t, f) => { const d = t - c; return Math.abs(d) < SNAP ? t : c + d * f; };
+const SPREAD = 11, LERP = 0.14;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const layerColor = (l) =>
+  l.t === "embed" ? C.embed : l.t === "head" ? C.head :
+  l.t === "patch" ? C.patch : l.t === "vit" ? C.vis :
+  l.t === "proj" ? C.proj : l.t === "draft" ? C.draft :
+  (l.global ? C.global : C.local);
+const fmtGB = (gb) => gb < 1 ? (gb * 1000).toFixed(0) + " MB" : gb.toFixed(1) + " GB";
+
+/* ---- educational explainers (Explain mode) --------------------------------- */
+const EXPLAIN = {
+  embed: { t: "Text embedding", b: "A 202,048 × 6,656 lookup (~1.34B params): 200,000 BPE tokens plus 2,048 special ids. Among the specials: id 200092 is the image placeholder and 200091 the video placeholder — the projector's output vectors are spliced into the sequence exactly where those ids sit, so from layer 0 onward text and vision share one residual stream. Untied from the LM head, and kept BF16 under K-Quant: an outlier here would poison all 52 layers downstream." },
+  head: { t: "LM head", b: "Final RMSNorm, then a 6,656 → 202,048 unembedding (untied, its own ~1.34B matrix). Glimmer adds final_logit_softcapping = 20: logits become 20·tanh(z/20), the Gemma-style clamp that bounds every logit to ±20 and tames overconfident spikes before sampling. Kept BF16 under K-Quant — logits feed sampling directly. Generation stops on eos id 200001." },
+  lm_local: { t: "Dense layer · sliding-window attention", b: "Attention sees only the previous 2,048 tokens, with RoPE θ=500,000 for position. 32 query heads share just 2 KV heads — a 16:1 GQA ratio, about the most extreme shipped in an open model: the entire KV write per token is 2×128 dims (~1 KB in BF16), which is what keeps the cache tiny. Three of every four layers (39 total). The FFN is a full dense SwiGLU, 6,656 → 19,968 → 6,656 (~399M) — there is no MoE anywhere in Glimmer; every token pays for every parameter." },
+  lm_global: { t: "Dense layer · GLOBAL attention · NoPE", b: "Full attention across all 131,072 positions — with NO positional encoding at all. The config's layer_rope_theta lists 0 at every full_attention index: these layers do pure content-based retrieval, and position information arrives pre-baked from the RoPE'd sliding-window layers around them. This NoPE-global recipe (cf. SmolLM3, Command A) degrades less at extreme range than rotating global layers too. 13 layers, every 4th (indices 3, 7, … 51)." },
+  spine: { t: "The global spine", b: "The pink bus marks the 13 global-attention layers — every 4th, indices 3 through 51. They are the only path for information to travel farther than 2,048 tokens, and they run NoPE. The 3:1 rhythm is the KV-cache trick: with 2 KV heads a token writes ~1 KB per layer, so full 131K context costs ~1.7 GB across the 13 global layers plus a fixed ~80 MB for all 39 SWA layers — versus ~7 GB if every layer attended globally." },
+  vit: { t: "Perception encoder — ViT-G/14", b: "A ~1.85B vision transformer: 50 layers × width 1,536 (16 heads × 96 dims), GELU MLP 1,536 → 8,960, RoPE θ=10,000. It runs the SAME 3:1 rhythm as the language model — window attention with full attention every 4th layer (plus the final layer): the hybrid-attention idea applied to pixels. Shipped frozen, and kept BF16 in every quantized variant — the card's '24 GB envelope' explicitly budgets headroom for it." },
+  patch: { t: "Patch + position embedding", b: "Images are cut into 14×14 pixel patches — in temporal pairs (patch_temporal = 2, so video is eaten two frames at a time; a still image is duplicated) — and each 3×2×14×14 block is projected to 1,536 dims. A learned 32×32 position grid is interpolated over the patch layout. After the encoder, 2×2 patch groups merge, capping an image at 4,096 visual tokens." },
+  proj: { t: "Multimodal projector", b: "The bridge between towers. The 2×2 merge concatenates four 1,536-d patch vectors into 6,144, then an MLP (6,144 → 4,096 → 6,656, GELU) maps them into the language model's residual width. Its outputs overwrite the image-token placeholders (id 200092) in the embedded sequence — downstream, the 52 decoder layers cannot tell text tokens from visual ones." },
+  draft: { t: "DFlash drafter — speculative decoding", b: "A 5-layer block-diffusion drafter that proposes 16 tokens in ONE forward pass, conditioned on hidden features tapped from target layers {1, 13, 25, 37, 49} — one tap per drafter layer, spread uniformly over the 52. The main model then verifies the whole block in parallel, keeping the correct prefix: output is bit-identical to normal decoding, just faster — 3.1× on an RTX 5090 (74.9 → 233.4 tok/s), 1.8× on M5 Max, 1.5× on M4 Max. Ships as a separate artifact; not counted in the totals here." },
+  softcap: { t: "Final logit softcapping", b: "logits = 20 · tanh(z / 20). A smooth clamp keeping every output logit inside ±20 — the trick Gemma 2 popularized. It prevents rare tokens from spiking to extreme confidence and stabilizes both sampling and distillation (Glimmer is distilled from Muse Spark, where well-behaved teacher logits matter)." },
+  oddments: { t: "The odd numbers", b: "Three config fields worth staring at: qk_scale_factor = 3.87 replaces the standard 1/√d_head attention temperature with a tuned value; output_multiplier = 0.19612 ≈ 1/√26 — exactly 1/√(52/2) — a depth-scaled damping on what each layer writes into the residual stream; and post_norm_eps = 1e-8 alongside rms_norm_eps = 1e-5 hints at extra post-norms (Gemma-2-style sandwich normalization) beyond the two per-block norms the reference tensor list enumerates." },
+  recon: { t: "28.35B derived vs 29.6B on the card", b: "Every count in this explorer derives strictly from config.json's enumerable tensors and lands at ~28.35B; the model card says ~29.6B including the vision encoder. The ~1.2B gap is tensors the config doesn't spell out — bias terms, the sandwich norms hinted by post_norm_eps, QK-norms, projector extras. Rather than fudge numbers to match marketing, the discrepancy is shown. Trust the shapes; treat the last billion as unenumerated glue." },
+};
+function explainLayer(l) {
+  const k = l.t === "lm" ? (l.global ? "lm_global" : "lm_local") : l.t;
+  return EXPLAIN[k] || { t: l.label, b: "" };
+}
+function explainWeight(w) {
+  const n = w.n;
+  if (n.startsWith("input_layernorm")) return { t: "Pre-attention RMSNorm", b: "RMSNorm on the residual stream before attention (pre-norm): 6,656 learned scales, eps 1e-5, no bias. Tiny but load-bearing — which is why every norm stays BF16 under K-Quant. Note post_norm_eps = 1e-8 in the config hints additional sandwich norms exist beyond the two enumerated here." };
+  if (n.startsWith("post_attention")) return { t: "Pre-FFN RMSNorm", b: "The second pre-norm of the block, between attention output and the FFN. Same 6,656 scales; same never-quantized rule." };
+  if (n.includes("self_attn.q_proj")) return { t: "Query projection", b: "6,656 → 4,096: 32 query heads × 128 dims. Attention logits are then scaled by the tuned qk_scale_factor 3.87 rather than the textbook 1/√128 convention." };
+  if (n.includes("self_attn.k_proj") || n.includes("self_attn.v_proj")) return { t: (n.includes("k_proj") ? "Key" : "Value") + " projection (GQA 16:1)", b: "Output is just 2 × 128 = 256 dims — two KV heads serving all 32 query heads, a 16:1 grouped-query ratio. This is the single most consequential number in the config: a token's whole KV-cache write is ~1 KB per layer in BF16, making the 131K context affordable on consumer VRAM." };
+  if (n.includes("self_attn.o_proj")) return { t: "Output projection", b: "Folds the 4,096 concatenated head outputs back into the 6,656-d residual stream — then the layer's contribution is damped by output_multiplier ≈ 1/√26 before the residual add." };
+  if (n.includes("self_attn.gate")) return { t: "Per-head output gate", b: "The card's 'Gated attention: Yes'. A learned gate per head scales that head's contribution before o_proj — a cheap nonlinearity that suppresses attention-sink pathologies and stabilizes long-context behavior. 32 × 6,656, always BF16." };
+  if (n.startsWith("mlp.")) return { t: "Dense SwiGLU FFN", b: "Full-width feed-forward: gate & up project 6,656 → 19,968, silu(gate)·up elementwise, down projects back. ~399M per layer × 52 layers ≈ 20.7B — the bulk of the model, and exactly where K-Quant's 4-bit compression pays off. Every token pays for all of it: no experts, no routing, no sparsity." };
+  if (n.includes("embed_tokens")) return { t: "Token table", b: "202,048 rows × 6,656 — one vector per token: 200k BPE plus 2,048 specials (image id 200092, video id 200091 among them). Untied; BF16 always." };
+  if (n.includes("model.norm")) return { t: "Final RMSNorm", b: "The last normalization before the LM head reads the residual stream." };
+  if (n.includes("lm_head")) return { t: "Unembedding", b: "Hidden → 202,048 logits, then softcapped: 20·tanh(z/20). Untied ~1.34B matrix, BF16 always — logits feed sampling directly." };
+  if (n.includes("vision.blocks") && n.includes("norm")) return { t: "Vision LayerNorm", b: "Per-block normalization in the encoder, 1,536 scales, eps 1e-5. ×50 blocks." };
+  if (n.includes("vision.blocks") && n.includes("attn")) return { t: "Vision attention projection", b: "1,536 → 1,536: 16 heads × 96 dims, no GQA in the encoder (vision sequences are short — ≤4,096 patches — so KV-cache pressure doesn't exist here). Window attention in 3 of 4 layers, full attention every 4th plus the final layer; RoPE θ=10,000." };
+  if (n.includes("vision.blocks") && n.includes("mlp")) return { t: "Vision MLP (GELU)", b: "Plain two-matrix GELU MLP, 1,536 → 8,960 → 1,536 — not gated like the decoder's SwiGLU. ~27.5M of the ~37M in each block." };
+  if (n.includes("patch_embed")) return { t: "Patch projection", b: "A convolution over 3 channels × 2 frames × 14×14 pixels → 1,536 dims. patch_temporal = 2 means video enters two frames per patch; stills get frame-duplicated." };
+  if (n.includes("pos_embed")) return { t: "Learned position grid", b: "32 × 32 × 1,536 learned positional embedding, interpolated to the actual patch grid, on top of the encoder's θ=10k RoPE." };
+  if (n.includes("projector.linear_1")) return { t: "Projector up (6,144 → 4,096)", b: "Takes the 2×2-merged patch vector (4 × 1,536 = 6,144 dims concatenated) into the projector's 4,096 hidden, GELU." };
+  if (n.includes("projector.linear_2")) return { t: "Projector out (4,096 → 6,656)", b: "Lands visual tokens in the decoder's residual width. These vectors replace image-placeholder ids in the embedded sequence — the exact point where the two towers fuse." };
+  return { t: n, b: "" };
+}
+
+/* ============================================================================
+   COMPONENT
+   ========================================================================== */
+function App() {
+  const mountRef = useRef(null);
+  const overlayRef = useRef(null);
+  const tipRef = useRef(null);
+  const st = useRef({
+    theta: 0.55, phi: 1.05, dist: 46, tTheta: 0.55, tPhi: 1.05, tDist: 46,
+    panX: 0, panY: 0, panZ: 0, tPanX: 0, tPanY: 0, tPanZ: 0, tCenterY: null,
+    dragging: false, panDrag: false, pinch: false, pDist: 0, pMidX: 0, pMidY: 0,
+    dx0: 0, dy0: 0, moved: false, mx: -99, my: -99, mxPx: -999, myPx: -999,
+    tapT: 0, pendingTap: false,
+    hovered: -1, selected: -1, hovSubId: -1, hovSpine: -1,
+    expand: new Float32Array(LAYERS.length),
+    showLabels: false, showSpine: true, showDraft: true, floor: false, explain: true,
+    filters: { norms: true }, time: 0, _lastCompN: null, _lastTip: "",
+    reduceMotion: false,
+  }).current;
+
+  const [hovUI, setHovUI] = useState(-1);
+  const [selUI, setSelUI] = useState(-1);
+  const [compUI, setCompUI] = useState(null);
+  const [lblUI, setLblUI] = useState(false);
+  const [spineUI, setSpineUI] = useState(true);
+  const [draftUI, setDraftUI] = useState(true);
+  const [floorUI, setFloorUI] = useState(false);
+  const [prec, setPrec] = useState("kq17");
+  const [exUI, setExUI] = useState(true);
+  const precRef = useRef("kq17"); precRef.current = prec;
+  const [filters, setFilters] = useState({ norms: true });
+  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  useEffect(() => { st.filters = filters; }, [filters]);
+  useEffect(() => {
+    const f = () => setMobile(window.innerWidth < 768);
+    window.addEventListener("resize", f);
+    return () => window.removeEventListener("resize", f);
+  }, []);
+
+  const selectCb = useRef(() => {});
+  selectCb.current = (idx) => { setSelUI(idx); if (idx >= 0 && window.innerWidth < 768) setSheetOpen(true); };
+  const doSelect = useCallback((idx) => {
+    st.selected = st.selected === idx ? -1 : idx;
+    selectCb.current(st.selected);
+  }, []);
+  const clearSelect = useCallback(() => { st.selected = -1; selectCb.current(-1); }, []);
+
+  /* -------- three.js bootstrap (run once) -------- */
+  useEffect(() => {
+    const el = mountRef.current, overlayEl = overlayRef.current, tipEl = tipRef.current;
+    if (!el || !overlayEl) return;
+    let Wd = el.clientWidth, Hd = el.clientHeight;
+    const disposables = [];
+    const track = (o) => { disposables.push(o); return o; };
+    st.reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setSize(Wd, Hd);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setClearColor(new THREE.Color(C.bg), 1);
+    el.insertBefore(renderer.domElement, el.firstChild);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(C.bg, 0.0055);
+    const camera = new THREE.PerspectiveCamera(42, Wd / Hd, 0.1, 800);
+    scene.add(new THREE.AmbientLight(0x7a8098, 0.62));
+    const dl = new THREE.DirectionalLight(0xfff2dd, 0.66); dl.position.set(18, 60, 28); scene.add(dl);
+    const pl = new THREE.PointLight(0x6fa8ff, 0.30, 150); pl.position.set(-26, 34, 16); scene.add(pl);
+    const pl2 = new THREE.PointLight(0x7ce8a8, 0.22, 120); pl2.position.set(26, 20, -10); scene.add(pl2);
+
+    if (Wd < 560) { st.dist = st.tDist = 84; } else if (Wd < 980) { st.dist = st.tDist = 60; }
+
+    const _m4 = new THREE.Matrix4(), _v = new THREE.Vector3(),
+          _q = new THREE.Quaternion(), _s = new THREE.Vector3();
+
+    /* ---- screen-space label pool (crisp DOM text; change-gated writes) ---- */
+    const pool = [];
+    function poolGet(i) {
+      if (pool[i]) return pool[i];
+      const d = document.createElement("div");
+      d.className = "ink-lbl";
+      const a = document.createElement("div"); a.className = "ink-lbl-a";
+      const b = document.createElement("div"); b.className = "ink-lbl-b";
+      d.appendChild(a); d.appendChild(b);
+      overlayEl.appendChild(d);
+      const rec = { d, a, b, _a: "", _b: "", _c: "" };
+      pool[i] = rec; return rec;
+    }
+    let poolN = 0;
+    function pushLabel(wx, wy, wz, main, sub, color, op, align) {
+      _v.set(wx, wy, wz).project(camera);
+      if (_v.z > 1 || _v.z < -1) return;
+      const sx = (_v.x * 0.5 + 0.5) * Wd, sy = (-_v.y * 0.5 + 0.5) * Hd;
+      if (sx < -180 || sx > Wd + 180 || sy < -60 || sy > Hd + 60) return;
+      const r = poolGet(poolN++);
+      if (r._a !== main) { r.a.textContent = main; r._a = main; }
+      if (r._b !== (sub || "")) { r.b.textContent = sub || ""; r.b.style.display = sub ? "block" : "none"; r._b = sub || ""; }
+      if (r._c !== color) { r.a.style.color = color; r._c = color; }
+      const tx = align === "right" ? "-100%" : align === "center" ? "-50%" : "0%";
+      r.d.style.transform = `translate3d(${sx.toFixed(1)}px,${sy.toFixed(1)}px,0) translate(${tx},-50%)`;
+      r.d.style.opacity = op.toFixed(2);
+      r.d.style.display = "block";
+    }
+    function poolFlush() { for (let i = poolN; i < pool.length; i++) if (pool[i]) pool[i].d.style.display = "none"; poolN = 0; }
+
+    /* ---- main stack: embed → 52 dense layers → head ---- */
+    const GAP = 0.05; let y = 0;
+    const meshes = [], baseY = [], proxies = [];
+    const proxyMat = track(new THREE.MeshBasicMaterial({ visible: false }));
+    function addProxy(w, h, d, x, py, z, li) {
+      const pGeo = track(new THREE.BoxGeometry(w, h, d));
+      const pm = new THREE.Mesh(pGeo, proxyMat);
+      pm.position.set(x, py, z); pm.userData = { li };
+      scene.add(pm); proxies.push(pm);
+      return pm;
+    }
+    for (let i = 0; i < STACK_N; i++) {
+      const Ld = LAYERS[i];
+      let h, w, d, col;
+      if (Ld.t === "embed") { h = 0.36; w = 5.6; d = 5.6; col = C.embed; }
+      else if (Ld.t === "head") { h = 0.36; w = 5.6; d = 5.6; col = C.head; }
+      else { h = 0.15; w = Ld.global ? 6.2 : 5.4; d = Ld.global ? 6.2 : 5.4; col = Ld.global ? C.global : C.local; }
+      const py = y + h / 2; y += h + GAP;
+      const geo = track(new THREE.BoxGeometry(w, h, d));
+      const mat = track(new THREE.MeshPhongMaterial({
+        color: new THREE.Color(col), transparent: true, opacity: 0.82, shininess: 55,
+        emissive: new THREE.Color(col), emissiveIntensity: Ld.global ? 0.16 : 0,
+      }));
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(0, py, 0);
+      m.userData = { li: i, baseY: py, baseX: 0, baseZ: 0, h, w, d, col };
+      scene.add(m); meshes.push(m); baseY.push(py);
+      addProxy(w, Math.max(h + GAP * 0.9, 0.34), d, 0, py, 0, i);
+    }
+    const stackH = y;
+
+    /* ---- GLOBAL SPINE: 13 NoPE full-attention layers, every 4th ---- */
+    const spineX = -8.4;
+    const spineGrp = new THREE.Group(); scene.add(spineGrp);
+    const segs = [], globalIdxs = [];
+    let firstG = -1, lastG = -1;
+    for (let i = 1; i <= CFG.layers; i++) {
+      if (LAYERS[i].global) {
+        globalIdxs.push(i);
+        if (firstG < 0) firstG = baseY[i];
+        lastG = baseY[i];
+        segs.push(spineX, baseY[i], 0, -3.0, baseY[i], 0);
+      }
+    }
+    segs.push(spineX, firstG, 0, spineX, lastG, 0);
+    const spineGeo = track(new THREE.BufferGeometry());
+    spineGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(segs), 3));
+    const spineMat = track(new THREE.LineBasicMaterial({ color: new THREE.Color(C.spine), transparent: true, opacity: 0.55 }));
+    spineGrp.add(new THREE.LineSegments(spineGeo, spineMat));
+    const tapGeo = track(new THREE.SphereGeometry(0.16, 12, 10));
+    const tapMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(C.spine) }));
+    const tapMesh = new THREE.InstancedMesh(tapGeo, tapMat, globalIdxs.length);
+    globalIdxs.forEach((gi, k) => { _m4.makeTranslation(spineX, baseY[gi], 0); tapMesh.setMatrixAt(k, _m4); });
+    tapMesh.instanceMatrix.needsUpdate = true;
+    spineGrp.add(tapMesh);
+    const spineMidY = (firstG + lastG) / 2;
+
+    /* ---- PERCEPTION TOWER: patch base → 50 ViT slabs → projector cap ---- */
+    const VX = 10.8;
+    const patchMesh = new THREE.Mesh(
+      track(new THREE.BoxGeometry(3.4, 0.3, 2.6)),
+      track(new THREE.MeshPhongMaterial({ color: new THREE.Color(C.patch), transparent: true, opacity: 0.82, shininess: 55, emissive: new THREE.Color(C.patch), emissiveIntensity: 0.05 })));
+    patchMesh.position.set(VX, 0.8, 0);
+    patchMesh.userData = { li: PATCH_I, baseY: 0.8, baseX: VX, baseZ: 0, col: C.patch };
+    scene.add(patchMesh); meshes[PATCH_I] = patchMesh; baseY[PATCH_I] = 0.8;
+    addProxy(3.6, 0.55, 2.8, VX, 0.8, 0, PATCH_I);
+
+    const V_N = CFG.vis.layers, V0 = 1.35, VSTEP = 0.128;
+    const towerGeo = track(new THREE.BoxGeometry(3.0, 0.085, 2.2));
+    const towerMat = track(new THREE.MeshPhongMaterial({ transparent: true, opacity: 0.85, shininess: 45 }));
+    const tower = new THREE.InstancedMesh(towerGeo, towerMat, V_N);
+    const _colVisW = new THREE.Color(C.vis), _colVisF = new THREE.Color(C.global);
+    for (let k = 0; k < V_N; k++) {
+      _m4.makeTranslation(VX, V0 + k * VSTEP, 0);
+      tower.setMatrixAt(k, _m4);
+      tower.setColorAt(k, isVisFull(k) ? _colVisF : _colVisW);
+    }
+    tower.instanceMatrix.needsUpdate = true;
+    if (tower.instanceColor) tower.instanceColor.needsUpdate = true;
+    scene.add(tower);
+    const towerTop = V0 + (V_N - 1) * VSTEP;
+    const towerMid = (V0 + towerTop) / 2;
+    const towerAnchor = new THREE.Mesh(track(new THREE.BoxGeometry(0.01, 0.01, 0.01)), proxyMat);
+    towerAnchor.position.set(VX, towerMid, 0);
+    towerAnchor.userData = { li: VIT_I, baseY: towerMid, baseX: VX, baseZ: 0, col: C.vis, anchor: true };
+    scene.add(towerAnchor); meshes[VIT_I] = towerAnchor; baseY[VIT_I] = towerMid;
+    addProxy(3.2, towerTop - V0 + 0.3, 2.4, VX, towerMid, 0, VIT_I);
+
+    const projY = towerTop + 0.45;
+    const projMesh = new THREE.Mesh(
+      track(new THREE.BoxGeometry(3.4, 0.3, 2.6)),
+      track(new THREE.MeshPhongMaterial({ color: new THREE.Color(C.proj), transparent: true, opacity: 0.82, shininess: 55, emissive: new THREE.Color(C.proj), emissiveIntensity: 0.08 })));
+    projMesh.position.set(VX, projY, 0);
+    projMesh.userData = { li: PROJ_I, baseY: projY, baseX: VX, baseZ: 0, col: C.proj };
+    scene.add(projMesh); meshes[PROJ_I] = projMesh; baseY[PROJ_I] = projY;
+    addProxy(3.6, 0.55, 2.8, VX, projY, 0, PROJ_I);
+
+    /* projector → sequence fusion line (visual tokens replace id 200092) */
+    const fuseGeo = track(new THREE.BufferGeometry());
+    fuseGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+      VX - 1.8, projY, 0,  3.1, baseY[0] + 0.1, 0,
+    ]), 3));
+    const fuseMat = track(new THREE.LineBasicMaterial({ color: new THREE.Color(C.proj), transparent: true, opacity: 0.4 }));
+    scene.add(new THREE.Line(fuseGeo, fuseMat));
+
+    /* ---- DFLASH DRAFTER: 5-slab column + dashed feature taps ---- */
+    const DX = 7.6, DZ = 5.8;
+    const draftGrp = new THREE.Group(); scene.add(draftGrp);
+    const draftSlabY = [];
+    for (let j = 0; j < CFG.draft.layers; j++) {
+      const dy = 4.7 + j * 0.42; draftSlabY.push(dy);
+      const dm = new THREE.Mesh(
+        track(new THREE.BoxGeometry(1.7, 0.18, 1.25)),
+        track(new THREE.MeshPhongMaterial({ color: new THREE.Color(C.draft), transparent: true, opacity: 0.85, shininess: 55, emissive: new THREE.Color(C.draft), emissiveIntensity: 0.1 })));
+      dm.position.set(DX, dy, DZ);
+      draftGrp.add(dm);
+    }
+    const draftMidY = (draftSlabY[0] + draftSlabY[CFG.draft.layers - 1]) / 2;
+    const draftAnchor = new THREE.Mesh(track(new THREE.BoxGeometry(0.01, 0.01, 0.01)), proxyMat);
+    draftAnchor.position.set(DX, draftMidY, DZ);
+    draftAnchor.userData = { li: DRAFT_I, baseY: draftMidY, baseX: DX, baseZ: DZ, col: C.draft, anchor: true };
+    scene.add(draftAnchor); meshes[DRAFT_I] = draftAnchor; baseY[DRAFT_I] = draftMidY;
+    addProxy(2.0, draftSlabY[4] - draftSlabY[0] + 0.6, 1.6, DX, draftMidY, DZ, DRAFT_I);
+
+    const tapSegs = [];
+    CFG.draft.taps.forEach((tl, j) => {
+      tapSegs.push(2.9, baseY[tl + 1], 0.5,  DX - 0.9, draftSlabY[j], DZ - 0.4);
+    });
+    const dashGeo = track(new THREE.BufferGeometry());
+    dashGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(tapSegs), 3));
+    const dashMat = track(new THREE.LineDashedMaterial({ color: new THREE.Color(C.draft), transparent: true, opacity: 0.45, dashSize: 0.34, gapSize: 0.22 }));
+    const dashLines = new THREE.LineSegments(dashGeo, dashMat);
+    dashLines.computeLineDistances();
+    draftGrp.add(dashLines);
+
+    /* ---- expansion: per-archetype sub-component group, built ONCE ---- */
+    const archeCache = new Map();
+    let activeArche = null;
+    function shapeBox(w) {
+      const maxD = Math.max(w.rows, w.cols, 1);
+      const ps = Math.max(0.12, Math.min(1.0, Math.sqrt(w.pM) / 55));
+      return {
+        bw: (0.45 + ps * 1.5) * Math.max(0.18, w.cols / maxD),
+        bd: (0.45 + ps * 1.5) * Math.max(0.18, w.rows / maxD),
+        bh: 0.05 + ps * 0.16,
+      };
+    }
+    function buildArche(arche) {
+      if (archeCache.has(arche)) return archeCache.get(arche);
+      const ws = weightsFor(arche);
+      const g = new THREE.Group(); g.visible = false; g.userData = { arche };
+      const cols = Math.ceil(Math.sqrt(ws.length)), spacing = 2.0;
+      let vy = 0; const totalH = ws.reduce((a, w) => a + shapeBox(w).bh + 0.12, 0);
+      ws.forEach((w, i) => {
+        const { bw, bd, bh } = shapeBox(w);
+        const r = Math.floor(i / cols), c = i % cols;
+        const fx = (c - (cols - 1) / 2) * spacing;
+        const fz = (r - Math.floor(ws.length / cols) / 2) * spacing;
+        const geo = track(new THREE.BoxGeometry(bw, bh, bd));
+        const mat = track(new THREE.MeshPhongMaterial({ color: new THREE.Color(w.color), transparent: true, opacity: 0, shininess: 60 }));
+        const mesh = new THREE.Mesh(geo, mat);
+        const eGeo = track(new THREE.EdgesGeometry(geo));
+        const eMat = track(new THREE.LineBasicMaterial({ color: new THREE.Color(w.color), transparent: true, opacity: 0 }));
+        mesh.add(new THREE.LineSegments(eGeo, eMat));
+        const short = w.n.replace("self_attn.", "sa.").replace("vision.blocks.{0..49}.", "V*.").replace("multi_modal_projector.", "mm.").replace("vision.", "v.").replace("mlp.", "").replace(/\s+\(.*\)/, "");
+        mesh.userData = { w, fx, fz, vy: vy - totalH / 2 + bh / 2, bh, eMat, short };
+        vy += bh + 0.12; g.add(mesh);
+      });
+      scene.add(g); archeCache.set(arche, g); return g;
+    }
+
+    const ray = new THREE.Raycaster(); const mouse = new THREE.Vector2(-99, -99);
+
+    function onResize() {
+      Wd = el.clientWidth; Hd = el.clientHeight;
+      camera.aspect = Wd / Hd; camera.updateProjectionMatrix(); renderer.setSize(Wd, Hd);
+    }
+    window.addEventListener("resize", onResize);
+    const ro = ("ResizeObserver" in window) ? new ResizeObserver(onResize) : null;
+    if (ro) ro.observe(el);
+
+    /* ====================  RENDER LOOP  ==================== */
+    let raf = 0, lastT = performance.now();
+    function frame(now) {
+      raf = requestAnimationFrame(frame);
+      const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now; st.time += dt;
+      const pulse = st.reduceMotion ? 0 : 1;
+
+      st.theta = slerp(st.theta, st.tTheta, 0.12); st.phi = slerp(st.phi, st.tPhi, 0.12);
+      st.dist = slerp(st.dist, st.tDist, 0.12);
+      st.panX = slerp(st.panX, st.tPanX, 0.14); st.panY = slerp(st.panY, st.tPanY, 0.14); st.panZ = slerp(st.panZ, st.tPanZ, 0.14);
+      const target = st.selected;
+      const focusY = target >= 0 ? baseY[target] : stackH * 0.46;
+      if (st.tCenterY === null) st.tCenterY = focusY;
+      st.tCenterY = slerp(st.tCenterY, focusY, 0.07);
+      if (target >= 0 && st.tDist > 34) st.tDist += (28 - st.tDist) * 0.02;
+      const cy = st.tCenterY + st.panY, lx = st.panX, lz = st.panZ;
+      camera.position.set(
+        lx + st.dist * Math.sin(st.phi) * Math.sin(st.theta),
+        cy + st.dist * Math.cos(st.phi),
+        lz + st.dist * Math.sin(st.phi) * Math.cos(st.theta));
+      camera.lookAt(lx, cy, lz);
+
+      /* raycast (hover + tap) */
+      if (!st.dragging || st.pendingTap) {
+        mouse.x = st.mx; mouse.y = st.my; ray.setFromCamera(mouse, camera);
+        let sub = null, subId = -1;
+        if (activeArche && activeArche.visible) {
+          const hh = ray.intersectObjects(activeArche.children, false);
+          if (hh.length && hh[0].object.userData.w) { sub = hh[0].object.userData.w; subId = activeArche.children.indexOf(hh[0].object); }
+        }
+        if (!sub) {
+          for (let i = 0; i < proxies.length; i++) proxies[i].visible = proxies[i].userData.li !== target;
+          const hh = ray.intersectObjects(proxies, false);
+          const nh = hh.length ? hh[0].object.userData.li : -1;
+          if (nh !== st.hovered) { st.hovered = nh; setHovUI(nh); }
+          st.hovSpine = -1;
+          if (st.showSpine && st.hovered < 0) {
+            const sh = ray.intersectObject(tapMesh, false);
+            if (sh.length) st.hovSpine = sh[0].instanceId;
+          }
+        } else { st.hovSpine = -1; if (st.hovered !== -1) { st.hovered = -1; setHovUI(-1); } }
+        const cn = sub ? sub.n : null;
+        if (cn !== st._lastCompN) { st._lastCompN = cn; setCompUI(sub); }
+        st.hovSubId = subId;
+        if (st.pendingTap) {
+          st.pendingTap = false;
+          if (subId < 0) { if (st.hovered >= 0) { st.selected = st.selected === st.hovered ? -1 : st.hovered; } else { st.selected = -1; } selectCb.current(st.selected); }
+        }
+      }
+
+      for (let i = 0; i < LAYERS.length; i++) {
+        st.expand[i] = slerp(st.expand[i], i === target ? 1 : 0, 0.1);
+        if (st.expand[i] < 0.002) st.expand[i] = 0;
+      }
+      const ep = target >= 0 ? st.expand[target] : 0;
+      const stackTarget = target >= 0 && target < STACK_N;
+      for (let i = 0; i < meshes.length; i++) {
+        const m = meshes[i], ud = m.userData;
+        let off = 0;
+        if (stackTarget && i < STACK_N) off = i < target ? -ep * SPREAD * 0.5 : i > target ? ep * SPREAD * 0.5 : 0;
+        m.position.y = slerp(m.position.y, ud.baseY + off, LERP);
+        if (ud.anchor) continue;
+        const isT = i === target;
+        const tOp = isT ? Math.max(0, 0.82 - st.expand[i] * 0.82) : 0.82;
+        m.material.opacity = slerp(m.material.opacity, tOp, 0.15);
+        const baseEmiss = (i < STACK_N && LAYERS[i].global) ? 0.16 : (ud.col === C.proj ? 0.08 : ud.col === C.patch ? 0.05 : 0);
+        if ((i === st.hovered || i === st.selected) && (!isT || st.expand[i] < 0.3)) {
+          m.material.emissive.set(ud.col); m.material.emissiveIntensity = 0.2 * (1 - st.expand[i]) + baseEmiss;
+        } else { m.material.emissive.set(ud.col); m.material.emissiveIntensity = baseEmiss; }
+      }
+      /* keep stack proxies glued to their (possibly spread) meshes */
+      for (let i = 0; i < proxies.length; i++) {
+        const li = proxies[i].userData.li;
+        if (li < STACK_N) proxies[i].position.y = meshes[li].position.y;
+      }
+      /* tower fade while its tensor expansion is open */
+      towerMat.opacity = slerp(towerMat.opacity, target === VIT_I ? Math.max(0.06, 0.85 - st.expand[VIT_I] * 0.79) : 0.85, 0.12);
+
+      /* ---- crisp DOM labels ---- */
+      poolN = 0;
+      const expandable = target >= 0 && weightsFor(LAYERS[target].arche).length > 0;
+      if (expandable && st.expand[target] > 0.01) {
+        const arche = LAYERS[target].arche;
+        let ag = activeArche;
+        if (!ag || ag.userData.arche !== arche) {
+          if (ag) ag.visible = false;
+          ag = buildArche(arche); ag.visible = true; activeArche = ag;
+        }
+        const cX = meshes[target].userData.baseX, cZ = meshes[target].userData.baseZ;
+        const cYm = meshes[target].position.y, prog = st.expand[target];
+        ag.position.set(cX, 0, cZ);
+        for (let ci = 0; ci < ag.children.length; ci++) {
+          const ch = ag.children[ci], cu = ch.userData;
+          const tx = st.floor ? cu.fx : 0, tz = st.floor ? cu.fz : 0, ty = cYm + (st.floor ? 0 : cu.vy);
+          ch.position.x = slerp(ch.position.x, tx, LERP);
+          ch.position.z = slerp(ch.position.z, tz, LERP);
+          ch.position.y = slerp(ch.position.y, ty, LERP);
+          const hov = ci === st.hovSubId;
+          ch.material.opacity = slerp(ch.material.opacity, prog * (hov ? 1 : 0.85), 0.15);
+          if (cu.eMat) cu.eMat.opacity = prog * (hov ? 0.6 : 0.25);
+          const sc = hov ? 1.12 : 1;
+          ch.scale.x = slerp(ch.scale.x, sc, 0.12); ch.scale.y = ch.scale.x; ch.scale.z = ch.scale.x;
+          ch.material.emissive.set(cu.w.color); ch.material.emissiveIntensity = hov ? 0.22 : 0;
+          if (prog > 0.35) pushLabel(
+            cX + ch.position.x,
+            ch.position.y + cu.bh / 2 + 0.16, cZ + ch.position.z,
+            cu.short, hov ? cu.w.s + " · " + fP(cu.w.pM) : cu.w.s,
+            hov ? "#FFFFFF" : cu.w.color, prog * (hov ? 1 : 0.72), st.floor ? "center" : "left");
+        }
+      } else if (activeArche && activeArche.visible) {
+        let done = true;
+        for (let ci = 0; ci < activeArche.children.length; ci++) {
+          const ch = activeArche.children[ci];
+          ch.material.opacity = slerp(ch.material.opacity, 0, 0.2);
+          if (ch.userData.eMat) ch.userData.eMat.opacity = ch.material.opacity * 0.25;
+          if (ch.material.opacity > 0.01) done = false;
+        }
+        if (done) { activeArche.visible = false; activeArche = null; }
+      }
+
+      /* spine */
+      spineGrp.visible = st.showSpine;
+      if (st.showSpine) {
+        spineMat.opacity = slerp(spineMat.opacity, 0.55, 0.1);
+        const selG = target >= 0 && target < STACK_N && LAYERS[target].t === "lm" && LAYERS[target].global ? target : -1;
+        for (let k = 0; k < globalIdxs.length; k++) {
+          const gi = globalIdxs[k];
+          const isSel = gi === selG;
+          const s = (isSel ? 1.9 : 1.0) * (0.85 + 0.15 * pulse * Math.sin(st.time * 3 + k));
+          _s.set(s, s, s); _q.identity(); _v.set(spineX, meshes[gi].position.y, 0);
+          _m4.compose(_v, _q, _s); tapMesh.setMatrixAt(k, _m4);
+        }
+        tapMesh.instanceMatrix.needsUpdate = true;
+        pushLabel(spineX - 0.5, spineMidY, 0, "GLOBAL SPINE", "13 layers · every 4th · NoPE · full 131K", C.spine, 0.9, "right");
+      }
+
+      /* second tower + drafter labels */
+      pushLabel(VX, towerTop + 1.6, 0, "PERCEPTION ENCODER", "ViT-G/14 · 50L · " + fP(LAYERS[VIT_I].tp) + " · frozen BF16", C.vis, 0.85, "center");
+      pushLabel((VX - 1.8 + 3.1) / 2, (projY + baseY[0]) / 2 + 0.4, 0, "visual tokens", "replace id 200092 in the sequence", C.proj, 0.6, "center");
+      draftGrp.visible = st.showDraft;
+      if (st.showDraft) {
+        pushLabel(DX, draftSlabY[4] + 0.8, DZ, "DFLASH DRAFTER", "5L · 16-tok blocks · taps {1,13,25,37,49}", C.draft, 0.8, "center");
+      }
+
+      /* per-layer parameter labels (toggle) */
+      if (st.showLabels) {
+        for (let i = 0; i < STACK_N; i++) {
+          if (i === target) continue;
+          const ud = meshes[i].userData;
+          pushLabel(ud.baseX + ud.w / 2 + 0.35, meshes[i].position.y, ud.baseZ, fP(LAYERS[i].tp), "", "#CFCBBF", 0.62, "left");
+        }
+      }
+      poolFlush();
+
+      /* hover tooltip / explainer card (change-gated writes) */
+      if (tipEl) {
+        let tk = "", tTitle = "", tColor = "#FFFFFF", tMeta = "", tBody = "";
+        if (!st.dragging && st.mxPx > -500) {
+          const px = precRef.current;
+          if (st.hovSubId >= 0 && activeArche && activeArche.visible) {
+            const ch = activeArche.children[st.hovSubId];
+            if (ch && ch.userData.w) {
+              const wgt = ch.userData.w;
+              if (st.explain) {
+                const ex = explainWeight(wgt);
+                tk = "w:" + wgt.n + px; tTitle = ex.t; tBody = ex.b; tColor = wgt.color;
+                tMeta = wgt.n + " · " + wgt.s + " · " + fP(wgt.pM) + " · " + wgt.dt(px);
+              }
+            }
+          } else if (st.hovSpine >= 0 && st.explain) {
+            const gi = globalIdxs[st.hovSpine];
+            tk = "sp:" + st.hovSpine; tTitle = EXPLAIN.spine.t; tBody = EXPLAIN.spine.b; tColor = C.spine;
+            tMeta = "tap " + (st.hovSpine + 1) + " of 13 → " + LAYERS[gi].label;
+          } else if (st.hovered >= 0 && st.hovered !== st.selected) {
+            const Lh = LAYERS[st.hovered];
+            tColor = layerColor(Lh);
+            tMeta = (Lh.tp > 0 ? fP(Lh.tp) + " params · " : "separate artifact · ") + "click to " + (Lh.t === "draft" ? "inspect" : "expand");
+            if (st.explain) {
+              const ex = explainLayer(Lh);
+              tk = "L:" + st.hovered + "x"; tTitle = Lh.label; tBody = ex.b;
+            } else {
+              tk = "L:" + st.hovered; tTitle = Lh.label;
+            }
+          }
+        }
+        if (tk) {
+          if (st._lastTip !== tk) {
+            st._lastTip = tk;
+            tipEl.querySelector(".tip-name").textContent = tTitle;
+            tipEl.querySelector(".tip-name").style.color = tColor;
+            tipEl.querySelector(".tip-sub").textContent = tMeta;
+            const bEl = tipEl.querySelector(".tip-body");
+            bEl.textContent = tBody; bEl.style.display = tBody ? "block" : "none";
+            tipEl.classList.toggle("big", !!tBody);
+          }
+          const tw = tBody ? 356 : 250;
+          const tx = clamp(st.mxPx + 16, 8, Wd - tw), ty = clamp(st.myPx + 14, 8, Math.max(8, Hd - (tBody ? 240 : 64)));
+          tipEl.style.transform = `translate3d(${tx}px,${ty}px,0)`;
+          tipEl.style.opacity = "1";
+        } else { tipEl.style.opacity = "0"; st._lastTip = ""; }
+      }
+
+      renderer.render(scene, camera);
+    }
+    raf = requestAnimationFrame(frame);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
+      if (ro) ro.disconnect();
+      disposables.forEach((o) => { if (o && o.dispose) o.dispose(); });
+      tower.dispose(); tapMesh.dispose();
+      renderer.dispose();
+      if (el.contains(renderer.domElement)) el.removeChild(renderer.domElement);
+      overlayEl.innerHTML = "";
+    };
+  }, []);
+
+  /* -------- keyboard -------- */
+  useEffect(() => {
+    function onKey(e) {
+      if (e.target && /input|textarea|select/i.test(e.target.tagName || "")) return;
+      const pan = st.tDist * 0.06;
+      if (e.key === "ArrowDown") { e.preventDefault(); st.selected = Math.min(LAYERS.length - 1, (st.selected < 0 ? -1 : st.selected) + 1); selectCb.current(st.selected); }
+      if (e.key === "ArrowUp") { e.preventDefault(); st.selected = Math.max(0, (st.selected < 0 ? 1 : st.selected) - 1); selectCb.current(st.selected); }
+      if (e.key === "Escape") { st.selected = -1; selectCb.current(-1); }
+      if (e.key === "w") st.tPanY += pan * 0.6;
+      if (e.key === "s" && !e.ctrlKey) st.tPanY -= pan * 0.6;
+      if (e.key === "a") { st.tPanX -= pan * Math.cos(st.tTheta); st.tPanZ += pan * Math.sin(st.tTheta); }
+      if (e.key === "d") { st.tPanX += pan * Math.cos(st.tTheta); st.tPanZ -= pan * Math.sin(st.tTheta); }
+      if (e.key === "r" || e.key === "R") { st.tPanX = st.tPanY = st.tPanZ = 0; st.tDist = 46; st.selected = -1; selectCb.current(-1); }
+      if (e.key === "L") togLbl();
+      if (e.key === "B") togSpine(); if (e.key === "D") togDraft();
+      if (e.key === "f" || e.key === "F") togFloor();
+      if (e.key === "e" || e.key === "E") togExplain();
+      if (e.key === "p" || e.key === "P") cycPrec();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  /* -------- mouse: L-drag orbit · R/M/Shift-drag pan -------- */
+  const setMouseNorm = (clientX, clientY) => {
+    const el = mountRef.current; if (!el) return;
+    const r = el.getBoundingClientRect();
+    st.mxPx = clientX - r.left; st.myPx = clientY - r.top;
+    st.mx = (st.mxPx / r.width) * 2 - 1;
+    st.my = -(st.myPx / r.height) * 2 + 1;
+  };
+  const isCanvas = (e) => e.target && e.target.tagName === "CANVAS";
+  const onDown = useCallback((e) => {
+    if (!isCanvas(e)) return;
+    st.dragging = true; st.panDrag = (e.button === 1 || e.button === 2 || e.shiftKey);
+    st.dx0 = e.clientX; st.dy0 = e.clientY; st.moved = false;
+    if (st.panDrag) e.preventDefault();
+  }, []);
+  const onMove = useCallback((e) => {
+    if (!isCanvas(e) && !st.dragging) { st.mx = -99; st.my = -99; st.mxPx = -999; return; }
+    setMouseNorm(e.clientX, e.clientY);
+    if (st.dragging) {
+      const dx = e.clientX - st.dx0, dy = e.clientY - st.dy0;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) st.moved = true;
+      if (st.panDrag) {
+        const k = st.tDist * 0.0016;
+        st.tPanX -= (dx * Math.cos(st.tTheta)) * k; st.tPanZ += (dx * Math.sin(st.tTheta)) * k;
+        st.tPanY += dy * k;
+      } else {
+        st.tTheta += dx * 0.005; st.tPhi = Math.max(0.2, Math.min(2.9, st.tPhi - dy * 0.005));
+      }
+      st.dx0 = e.clientX; st.dy0 = e.clientY;
+    }
+  }, []);
+  const onUp = useCallback(() => {
+    if (st.dragging && !st.moved && !st.panDrag) st.pendingTap = true;
+    st.dragging = false; st.panDrag = false;
+  }, []);
+  const onLeave = useCallback(() => { st.mx = -99; st.my = -99; st.mxPx = -999; st.dragging = false; st.panDrag = false; }, []);
+  const onWheel = useCallback((e) => { st.tDist = clamp(st.tDist + e.deltaY * 0.03, 4, 160); }, []);
+  const onCtx = useCallback((e) => e.preventDefault(), []);
+  const onDbl = useCallback(() => { st.tPanX = st.tPanY = st.tPanZ = 0; st.tDist = window.innerWidth < 560 ? 84 : 46; }, []);
+
+  /* -------- touch: 1-finger orbit · 2-finger pinch/pan · tap select -------- */
+  const tDist2 = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  const onTS = useCallback((e) => {
+    if (!isCanvas(e)) return;
+    const t = e.touches;
+    if (t.length === 1) {
+      st.dragging = true; st.pinch = false; st.moved = false; st.tapT = performance.now();
+      st.dx0 = t[0].clientX; st.dy0 = t[0].clientY;
+      setMouseNorm(t[0].clientX, t[0].clientY);
+    } else if (t.length === 2) {
+      st.dragging = true; st.pinch = true; st.moved = true;
+      st.pDist = tDist2(t);
+      st.pMidX = (t[0].clientX + t[1].clientX) / 2; st.pMidY = (t[0].clientY + t[1].clientY) / 2;
+    }
+  }, []);
+  const onTM = useCallback((e) => {
+    const t = e.touches;
+    if (st.pinch && t.length === 2) {
+      const nd = tDist2(t);
+      if (nd > 0 && st.pDist > 0) st.tDist = clamp(st.tDist * (st.pDist / nd), 4, 160);
+      st.pDist = nd;
+      const mx = (t[0].clientX + t[1].clientX) / 2, my = (t[0].clientY + t[1].clientY) / 2;
+      const k = st.tDist * 0.0016;
+      st.tPanX -= ((mx - st.pMidX) * Math.cos(st.tTheta)) * k; st.tPanZ += ((mx - st.pMidX) * Math.sin(st.tTheta)) * k;
+      st.tPanY += (my - st.pMidY) * k;
+      st.pMidX = mx; st.pMidY = my;
+    } else if (t.length === 1 && st.dragging && !st.pinch) {
+      const dx = t[0].clientX - st.dx0, dy = t[0].clientY - st.dy0;
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) st.moved = true;
+      st.tTheta += dx * 0.006; st.tPhi = Math.max(0.2, Math.min(2.9, st.tPhi - dy * 0.006));
+      st.dx0 = t[0].clientX; st.dy0 = t[0].clientY;
+      setMouseNorm(t[0].clientX, t[0].clientY);
+    }
+  }, []);
+  const onTE = useCallback((e) => {
+    if (e.touches.length === 0) {
+      if (!st.pinch && !st.moved && performance.now() - st.tapT < 350) st.pendingTap = true;
+      st.dragging = false; st.pinch = false;
+    } else if (e.touches.length === 1) {
+      st.pinch = false; st.dx0 = e.touches[0].clientX; st.dy0 = e.touches[0].clientY; st.moved = true;
+    }
+  }, []);
+
+  /* -------- toggles -------- */
+  function togExplain() { st.explain = !st.explain; setExUI(st.explain); }
+  function togLbl() { st.showLabels = !st.showLabels; setLblUI(st.showLabels); }
+  function togSpine() { st.showSpine = !st.showSpine; setSpineUI(st.showSpine); }
+  function togDraft() { st.showDraft = !st.showDraft; setDraftUI(st.showDraft); }
+  function togFloor() { st.floor = !st.floor; setFloorUI(st.floor); }
+  function cycPrec() { setPrec((p) => p === "bf16" ? "kq17" : "bf16"); }
+  const navLayer = (d) => {
+    st.selected = clamp((st.selected < 0 ? (d > 0 ? -1 : 1) : st.selected) + d, 0, LAYERS.length - 1);
+    selectCb.current(st.selected);
+  };
+
+  /* -------- derived UI -------- */
+  const L = selUI >= 0 ? LAYERS[selUI] : null;
+  const ws = L ? weightsFor(L.arche).filter((w) => filters.norms || w.cat !== "norm") : [];
+  const layerVramGB = L ? vramMB(weightsFor(L.arche), prec) / 1000 : 0;
+  const isDraft = L && L.t === "draft";
+
+  const inspector = html`<div>
+    ${!L && html`<${Overview} prec=${prec} />`}
+    ${L && html`<div>
+      <${Sec} t="Summary">
+        ${!isDraft && html`<${Row} l="Total params" v=${fP(L.tp)} />`}
+        <${Row} l="Archetype" v=${L.arche} />
+        ${!isDraft && html`<${Row} l=${"VRAM · " + PREC[prec].label} v=${fmtGB(layerVramGB)} />`}
+        ${isDraft && html`<${Row} l="Counted in totals" v="no · separate artifact" />`}
+      <//>
+
+      ${exUI && html`<${Sec} t="What is this?">
+        <${Note} c=${layerColor(L)}>
+          <b style=${{ color: layerColor(L), fontStyle: "normal" }}>${explainLayer(L).t}.</b> ${explainLayer(L).b}
+        <//>
+      <//>`}
+
+      ${L.t === "lm" && html`<${Sec} t="Attention">
+        <${Row} l="Type" v=${L.global ? "Global (full 131K)" : "Sliding window (2048)"} />
+        <${Row} l="Q heads" v=${CFG.heads + " × " + CFG.headDim} />
+        <${Row} l="KV heads (GQA)" v=${CFG.kv + " × " + CFG.headDim} />
+        <${Row} l="GQA ratio" v=${(CFG.heads / CFG.kv) + "×"} />
+        <${Row} l="Position" v=${L.global ? "NONE (NoPE)" : "RoPE θ 500 000"} />
+        <${Row} l="QK scale" v=${CFG.qkScale} />
+        <${Row} l="Gating" v="per-head (gated attention)" />
+        <${Note} c=${L.global ? C.global : C.local}>
+          ${L.global
+            ? "Global layer: attends all 131 072 positions with no positional encoding — layer_rope_theta is 0 here. Pure content-based retrieval; position comes from the RoPE'd SWA layers around it. 1 of every 4 layers — the only long-range path."
+            : "Sliding-window layer: a 2 048-token window with RoPE θ=500k. KV write per token is 2 heads × 128 dims ≈ 1 KB — the 16:1 GQA that makes long context cheap. 3 of every 4 layers."}
+        <//>
+      <//>`}
+
+      ${isDraft && html`<div>
+        <${Sec} t="DFlash drafter · spec">
+          <${Row} l="Draft layers" v="5" />
+          <${Row} l="Block size" v="16 tokens / pass" />
+          <${Row} l="Attention" v="SWA 2048, all layers" />
+          <${Row} l="Heads (Q/KV)" v="32 / 8" />
+          <${Row} l="Sequence length" v="131 072" />
+          <${Row} l="Feature taps" v="{1, 13, 25, 37, 49}" />
+        <//>
+        <${Sec} t="Measured speed (K-Quant-17GB + drafter)">
+          <${Row} l="RTX 5090" v="74.9 → 233.4 tok/s · 3.1×" />
+          <${Row} l="Apple M5 Max" v="26.6 → 50.2 tok/s · 1.8×" />
+          <${Row} l="Apple M4 Max" v="23.7 → 37.8 tok/s · 1.5×" />
+          <${Note} c=${C.draft}>Verification accepts or corrects each proposed block, so output is identical to plain decoding — speculation only changes wall-clock. Batch 1, greedy; M-series via ExecuTorch, RTX via llama.cpp.<//>
+        <//>
+      </div>`}
+
+      ${!isDraft && html`<${Sec} t=${"Weights · " + ws.length}
+        right=${html`<${FBtn} on=${filters.norms} onClick=${() => setFilters((f) => ({ norms: !f.norms }))} label="norms" c=${C.norm} />`}>
+        ${ws.map((w, i) => {
+          const isHov = compUI && compUI.n === w.n;
+          const dt = w.dt(prec);
+          const dtC = dt === "KQ4" ? "#7CE8A8" : C.attn;
+          const wBytes = w.pM * bytesFor(w, prec);
+          return html`<div key=${i} class="wrow" style=${{ background: isHov ? "#FFFFFF0d" : "transparent" }}>
+            <span class="wdot" style=${{ background: w.color }} />
+            <span style=${{ flex: 1, minWidth: 0 }}>
+              <span class="wname" style=${{ color: isHov ? "#fff" : T.paper }}>${w.n}</span>
+              <span class="wshape">${w.s}<i class="wtag" style=${{ color: dtC, borderColor: dtC + "55" }}>${dt}</i></span>
+            </span>
+            <span style=${{ textAlign: "right", flexShrink: 0 }}>
+              <span class="wp" style=${{ color: "#8FB8FF" }}>${fP(w.pM)}</span>
+              <span class="wb">${wBytes < 1000 ? wBytes.toFixed(0) + " MB" : (wBytes / 1000).toFixed(1) + " GB"}</span>
+            </span>
+          </div>`;
+        })}
+      <//>`}
+
+      ${compUI && html`<${Sec} t="Focused tensor">
+        <div style=${{ background: "#FFFFFF08", borderRadius: 8, padding: 10, border: "1px solid " + T.line }}>
+          <div style=${{ fontSize: 13, fontWeight: 700, color: "#fff", marginBottom: 6, fontFamily: T.mono, wordBreak: "break-all" }}>${compUI.n}</div>
+          <${Row} l="Shape" v=${compUI.s} />
+          <${Row} l="Dtype" v=${compUI.dt(prec)} />
+          <${Row} l="Params" v=${fP(compUI.pM)} />
+          <${Row} l="Size" v=${(() => { const b = compUI.pM * bytesFor(compUI, prec); return b < 1000 ? b.toFixed(1) + " MB" : (b / 1000).toFixed(2) + " GB"; })()} />
+          ${exUI && html`<div style=${{ marginTop: 8, fontSize: 12, color: T.mut, lineHeight: 1.65 }}>
+            <b style=${{ color: compUI.color }}>${explainWeight(compUI).t}.</b> ${explainWeight(compUI).b}
+          </div>`}
+        </div>
+      <//>`}
+
+      ${!isDraft && html`<${Sec} t="VRAM by precision"><${VBar} arche=${L.arche} prec=${prec} /><//>`}
+    </div>`}
+  </div>`;
+
+  const legend = html`<div class="legend">
+    ${[["SWA", C.local], ["Global·NoPE", C.global], ["FFN", C.ffn], ["Embed", C.embed], ["Head", C.head], ["Vision", C.vis], ["Projector", C.proj], ["Drafter", C.draft]].map((p) =>
+      html`<span key=${p[0]} class="legit"><i style=${{ background: p[1] }} />${p[0]}</span>`)}
+  </div>`;
+
+  const headerTitle = L
+    ? html`<span style=${{ fontFamily: T.serif, fontSize: 17, fontWeight: 600, color: "#fff", fontStyle: "italic", letterSpacing: 0.2 }}>
+        ${L.label.split(" · ")[0]}
+        <span style=${{ fontFamily: T.mono, fontStyle: "normal", fontSize: 11, color: T.mut, marginLeft: 8 }}>${L.label.split(" · ").slice(1).join(" · ")}</span>
+        ${L.t === "lm" && L.global && html`<span class="chip" style=${{ color: C.global, borderColor: C.global + "55" }}>◆ NoPE global</span>`}
+        ${L.t === "lm" && L.local && html`<span class="chip" style=${{ color: C.local, borderColor: C.local + "55" }}>○ swa 2048</span>`}
+      </span>`
+    : html`<span style=${{ fontFamily: T.serif, fontSize: 17, fontStyle: "italic", color: "#fff" }}>Model overview</span>`;
+
+  const navBtns = html`<span style=${{ display: "inline-flex", gap: 6 }}>
+    <button class="navb" aria-label="Previous layer" onClick=${(e) => { e.stopPropagation(); navLayer(-1); }}>↓</button>
+    <button class="navb" aria-label="Next layer" onClick=${(e) => { e.stopPropagation(); navLayer(1); }}>↑</button>
+    ${L && html`<button class="navb" aria-label="Clear selection" onClick=${(e) => { e.stopPropagation(); clearSelect(); }}>✕</button>`}
+  </span>`;
+
+  const settingRows = html`<div style=${{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
+    <${TBtn} on=${exUI} onClick=${togExplain} label="Explain on hover" k="E" c=${C.embed} />
+    <${TBtn} on=${spineUI} onClick=${togSpine} label="Global spine" k="⇧B" c=${C.global} />
+    <${TBtn} on=${draftUI} onClick=${togDraft} label="DFlash drafter" k="⇧D" c=${C.draft} />
+    <${TBtn} on=${lblUI} onClick=${togLbl} label="Param labels" k="⇧L" />
+    <${TBtn} on=${floorUI} onClick=${togFloor} label=${floorUI ? "Floor expand" : "Column expand"} k="F" />
+  </div>`;
+
+  return html`<div style=${{ width: "100vw", height: "100vh", display: "flex", background: T.bg, fontFamily: T.mono, color: T.paper, overflow: "hidden", position: "relative" }}>
+    <style>${CSS}</style>
+
+    ${!mobile && html`<div class="rail" role="listbox" aria-label="Layers">
+      <div class="rail-cap">HEAD</div>
+      <div style=${{ flex: 1, display: "flex", flexDirection: "column-reverse", padding: "2px 5px" }}>
+        ${LAYERS.slice(0, STACK_N).map((l, i) => {
+          const isA = i === selUI, isH = i === hovUI;
+          const cc = layerColor(l);
+          return html`<div key=${i} title=${l.label + " · " + fP(l.tp)}
+            onClick=${() => doSelect(i)}
+            class="rail-row"
+            style=${{
+              flex: l.t === "lm" ? "1 1 2px" : "0 0 6px",
+              background: isA ? cc : isH ? cc + "99" : cc + "3d",
+              boxShadow: l.global ? "inset 3px 0 0 " + C.global : "none",
+            }} />`;
+        })}
+      </div>
+      <div class="rail-cap">IN</div>
+    </div>`}
+
+    <div ref=${mountRef} class="stage"
+      onMouseDown=${onDown} onMouseMove=${onMove} onMouseUp=${onUp} onMouseLeave=${onLeave}
+      onWheel=${onWheel} onContextMenu=${onCtx} onDblClick=${onDbl}
+      onTouchStart=${onTS} onTouchMove=${onTM} onTouchEnd=${onTE}>
+
+      <div ref=${overlayRef} class="overlay" aria-hidden="true" />
+      <div ref=${tipRef} class="tip" aria-hidden="true">
+        <div class="tip-name" />
+        <div class="tip-sub" />
+        <div class="tip-body" />
+      </div>
+
+      <div class="hud brand">
+        <div class="brand-eyebrow">Architecture explorer</div>
+        <div class="brand-word">Muse Glimmer</div>
+        ${!mobile && html`<div>
+          <div class="brand-sub">Meta Superintelligence Lab · dense 30B VLM · 52L text + 50L vision · no MoE</div>
+          <div class="brand-sub" style=${{ color: C.global }}>◆ ${LOCAL_LAYERS} SWA (win 2048, RoPE 500k) · ${GLOBAL_LAYERS} global (NoPE) · GQA 32:2 · ctx 131K</div>
+        </div>`}
+      </div>
+
+      <div class="hud prec-wrap">
+        <div class="prec">
+          ${["bf16", "kq17"].map((p) => {
+            const on = prec === p;
+            return html`<button key=${p} onClick=${() => setPrec(p)} aria-pressed=${on}
+              style=${{ background: on ? PREC[p].c + "1f" : "transparent", color: on ? PREC[p].c : T.faint, borderRight: p === "bf16" ? "1px solid " + T.line : "none" }}>
+              ${PREC[p].label}<b>${(p === "kq17" ? VRAM.kq17 : VRAM.bf16).toFixed(0)} GB</b>
+            </button>`;
+          })}
+        </div>
+        ${!mobile && html`<div class="prec-repo" style=${{ color: PREC[prec].c }}>${PREC[prec].repo} · [P]</div>`}
+      </div>
+
+      <div class="hud controls">
+        ${mobile
+          ? html`<button class="iconb" aria-label="View settings" onClick=${() => setMenuOpen((v) => !v)}>⚙</button>`
+          : settingRows}
+        <button class="iconb" aria-label="Help" onClick=${() => setHelpOpen((v) => !v)}>?</button>
+      </div>
+      ${mobile && menuOpen && html`<div class="hud popover" style=${{ top: 92, right: 12 }}>${settingRows}</div>`}
+      ${helpOpen && html`<div class="hud popover" style=${{ top: mobile ? 92 : 56, right: mobile ? 52 : 12, maxWidth: 260 }}>
+        <div class="pop-h">Controls</div>
+        ${mobile ? html`<div class="pop-b">
+          drag — orbit<br />pinch — zoom · two-finger drag — pan<br />tap layer / tower — expand · tap again — close<br />double-tap — reset view<br />explanations appear in the sheet below
+        </div>` : html`<div class="pop-b">
+          drag — orbit · right-drag / WASD — pan<br />scroll — zoom · double-click / R — reset<br />click layer / tower — expand · Esc — close<br />↑ ↓ — walk layers · P — precision<br />E — explain · ⇧B spine · ⇧D drafter · ⇧L labels · F expand mode
+        </div>`}
+      </div>`}
+
+      ${!mobile && html`<div class="hud stats">
+        <${Bdg} l="TOTAL (derived)" v=${fP(TOTAL_P)} c=${C.accent} />
+        <${Bdg} l="LANGUAGE" v=${fP(LM_P)} c=${C.local} />
+        <${Bdg} l="VISION + PROJ" v=${fP(VIS_P)} c=${C.vis} />
+        <${Bdg} l=${"VRAM " + PREC[prec].label} v=${(prec === "kq17" ? VRAM.kq17 : VRAM.bf16).toFixed(0) + " GB"} c=${PREC[prec].c} />
+        <${Bdg} l="CONTEXT" v="131K" c=${C.head} />
+      </div>`}
+    </div>
+
+    ${!mobile && html`<div class="side">
+      <div class="side-h">
+        <div>
+          <div class="eyebrow">${L ? "Inspector" : "Muse Glimmer 30B"}</div>
+          ${headerTitle}
+        </div>
+        ${navBtns}
+      </div>
+      <div class="side-body">${inspector}</div>
+      <div class="side-f">${legend}</div>
+    </div>`}
+
+    ${mobile && html`<div class=${"sheet" + (sheetOpen ? " open" : "")}>
+      <div class="sheet-h" onClick=${() => setSheetOpen((v) => !v)} role="button" aria-expanded=${sheetOpen}>
+        <div class="grab" />
+        <div style=${{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style=${{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            ${L ? headerTitle : html`<span style=${{ fontFamily: T.serif, fontStyle: "italic", fontSize: 16, color: "#fff" }}>
+              Muse Glimmer <span style=${{ fontFamily: T.mono, fontStyle: "normal", fontSize: 11, color: T.mut }}>${fP(TOTAL_P)} dense · 131K ctx</span>
+            </span>`}
+          </div>
+          ${navBtns}
+        </div>
+      </div>
+      ${sheetOpen && html`<div class="sheet-body">${inspector}<div style=${{ height: 8 }} />${legend}</div>`}
+    </div>`}
+  </div>`;
+}
+
+/* ---- UI atoms --------------------------------------------------------------- */
+function TBtn(p) {
+  const c = p.c || "#8FB8FF";
+  return html`<button onClick=${p.onClick} aria-pressed=${p.on} class="tbtn"
+    style=${{ background: p.on ? c + "1a" : "#FFFFFF08", borderColor: p.on ? c + "55" : T.line, color: p.on ? c : T.mut }}>
+    <span style=${{ width: 7, height: 7, borderRadius: 7, background: p.on ? c : "#3A4058", flexShrink: 0 }} />
+    ${p.label}${p.k && html`<span style=${{ fontSize: 10, color: T.faint }}>${p.k}</span>`}
+  </button>`;
+}
+function FBtn(p) {
+  return html`<button onClick=${p.onClick} aria-pressed=${p.on} class="tbtn" style=${{ padding: "3px 9px", fontSize: 11, background: p.on ? p.c + "1a" : "#FFFFFF08", borderColor: p.on ? p.c + "55" : T.line, color: p.on ? p.c : T.faint }}>
+    <span style=${{ width: 6, height: 6, borderRadius: 6, background: p.on ? p.c : "#3A4058" }} />${p.label}
+  </button>`;
+}
+function Bdg(p) {
+  return html`<div style=${{ background: p.c + "12", border: "1px solid " + p.c + "33", borderRadius: 8, padding: "7px 12px", backdropFilter: "blur(6px)" }}>
+    <div style=${{ fontSize: 10, letterSpacing: 1.6, color: p.c + "bb" }}>${p.l}</div>
+    <div style=${{ fontSize: 17, fontWeight: 700, color: p.c, marginTop: 1, fontVariantNumeric: "tabular-nums" }}>${p.v}</div>
+  </div>`;
+}
+function Sec(p) {
+  return html`<div style=${{ marginTop: 18 }}>
+    <div style=${{ display: "flex", alignItems: "baseline", justifyContent: "space-between", paddingBottom: 6, borderBottom: "1px solid " + T.line, marginBottom: 7 }}>
+      <span style=${{ fontFamily: T.serif, fontStyle: "italic", fontSize: 14.5, color: "#8FB8FF", letterSpacing: 0.3 }}>${p.t}</span>
+      ${p.right || null}
+    </div>
+    ${p.children}
+  </div>`;
+}
+function Row(p) {
+  return html`<div style=${{ display: "flex", justifyContent: "space-between", gap: 12, padding: "4.5px 0", borderBottom: "1px solid #FFFFFF08" }}>
+    <span style=${{ fontSize: 12.5, color: T.mut }}>${p.l}</span>
+    <span style=${{ fontSize: 12.5, color: T.paper, fontWeight: 600, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>${p.v}</span>
+  </div>`;
+}
+function Note(p) {
+  return html`<div style=${{ marginTop: 8, fontSize: 12, color: T.mut, lineHeight: 1.65, background: p.c + "0d", border: "1px solid " + p.c + "26", borderRadius: 8, padding: "9px 11px" }}>${p.children}</div>`;
+}
+function PB(p) {
+  const pct = Math.max(1, (p.v / p.mx) * 100);
+  return html`<div style=${{ marginBottom: 8 }}>
+    <div style=${{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 3 }}>
+      <span style=${{ color: T.mut }}>${p.l}</span><span style=${{ color: p.c, fontVariantNumeric: "tabular-nums" }}>${fP(p.v)}</span>
+    </div>
+    <div style=${{ height: 4, background: "#FFFFFF0a", borderRadius: 2 }}><div style=${{ width: pct + "%", height: "100%", background: p.c, borderRadius: 2 }} /></div>
+  </div>`;
+}
+function VBar(p) {
+  const bf = vramMB(weightsFor(p.arche), "bf16") / 1000, kq = vramMB(weightsFor(p.arche), "kq17") / 1000, mx = bf;
+  return html`<div>${[{ n: "BF16", v: bf, c: C.attn, k: "bf16" }, { n: "K-QUANT", v: kq, c: "#7CE8A8", k: "kq17" }].map((it) => {
+    const cur = p.prec === it.k;
+    const val = it.v < 1 ? (it.v * 1000).toFixed(0) + " MB" : it.v.toFixed(2) + " GB";
+    return html`<div key=${it.k} style=${{ marginBottom: 8 }}>
+      <div style=${{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 3 }}>
+        <span style=${{ color: cur ? it.c : T.faint, fontWeight: cur ? 700 : 400 }}>${it.n}${cur ? " ◂" : ""}</span>
+        <span style=${{ color: cur ? it.c : T.faint, fontVariantNumeric: "tabular-nums" }}>${val}</span>
+      </div>
+      <div style=${{ height: 4, background: "#FFFFFF08", borderRadius: 2 }}><div style=${{ width: Math.max(1, (it.v / mx) * 100) + "%", height: "100%", background: cur ? it.c : it.c + "40", borderRadius: 2 }} /></div>
+    </div>`;
+  })}
+    <div style=${{ fontSize: 11.5, color: T.mut, marginTop: 2 }}>${(bf / kq).toFixed(2)}× smaller in K-Quant</div>
+  </div>`;
+}
+function Overview(p) {
+  return html`<div>
+    <${Sec} t="Two release variants">
+      <div style=${{ display: "flex", gap: 8, marginBottom: 8 }}>
+        ${["bf16", "kq17"].map((k) => {
+          const cur = p.prec === k;
+          return html`<div key=${k} style=${{ flex: 1, background: PREC[k].c + (cur ? "18" : "08"), border: "1px solid " + PREC[k].c + (cur ? "55" : "22"), borderRadius: 10, padding: 11 }}>
+            <div style=${{ fontSize: 12.5, fontWeight: 700, color: PREC[k].c }}>${PREC[k].label}</div>
+            <div style=${{ fontSize: 20, fontWeight: 700, color: "#fff", marginTop: 3, fontVariantNumeric: "tabular-nums" }}>${(k === "kq17" ? VRAM.kq17 : VRAM.bf16).toFixed(0)} GB</div>
+            <div style=${{ fontSize: 10.5, color: T.faint, marginTop: 4 }}>${PREC[k].repo}</div>
+          </div>`;
+        })}
+      </div>
+      <${Note} c="#7CE8A8">
+        Same architecture, different weight storage. K-Quant packs the 52 layers' attention + FFN matmuls at ~4-bit with block scales (~4.5 bit/param effective); embeddings, LM head, norms, per-head attention gates and the entire vision tower stay BF16 — the language-model file lands under 20 GB, the whole system inside a 24–32 GB envelope with KV cache + drafter, at 0.2–1.0% measured benchmark degradation.
+      <//>
+    <//>
+    <${Sec} t="Architecture">
+      <${Row} l="Derived total" v=${fP(TOTAL_P)} />
+      <${Row} l="Model-card total" v="~29.6B" />
+      <${Row} l="Layers" v="52 · all dense · no MoE" />
+      <${Row} l="Hidden" v="6 656" />
+      <${Row} l="FFN (SwiGLU)" v="19 968" />
+      <${Row} l="Heads (Q/KV)" v="32 / 2 · GQA 16:1" />
+      <${Row} l="Context" v="131 072" />
+      <${Row} l="Vocab" v="202 048 (200k BPE + 2 048)" />
+      <${Note} c=${C.accent}>${EXPLAIN.recon.b}<//>
+    <//>
+    <${Sec} t="Hybrid attention · 3:1 · NoPE globals">
+      <${Row} l="SWA layers" v=${LOCAL_LAYERS + " · win 2048 · RoPE θ500k"} />
+      <${Row} l="Global layers" v=${GLOBAL_LAYERS + " · every 4th · NoPE"} />
+      <${Row} l="KV / token / layer" v="~1 KB (BF16)" />
+      <${Row} l="KV cache @ 131K" v=${KV_FULL_GB.toFixed(1) + " GB (vs " + KV_ALLGLOBAL_GB.toFixed(1) + " all-global)"} />
+      <${Note} c=${C.global}>${EXPLAIN.spine.b}<//>
+    <//>
+    <${Sec} t="Perception encoder">
+      <${Row} l="Encoder" v=${"ViT-G/14 · " + fP(LAYERS[VIT_I].tp)} />
+      <${Row} l="Layers × width" v="50 × 1 536 (16 h × 96)" />
+      <${Row} l="Attention" v="window 3:1 full · RoPE θ10k" />
+      <${Row} l="Patch" v="14 × 14 · 2 frames deep" />
+      <${Row} l="Max visual tokens" v="4 096 / image (2×2 merge)" />
+      <${Row} l="Projector" v="6 144 → 4 096 → 6 656" />
+      <${Note} c=${C.vis}>${EXPLAIN.vit.b}<//>
+    <//>
+    <${Sec} t="Speculative decoding · DFlash">
+      <${Row} l="Drafter" v="5L · 16-token blocks" />
+      <${Row} l="Feature taps" v="{1, 13, 25, 37, 49}" />
+      <${Row} l="RTX 5090" v="3.1× (74.9 → 233.4 tok/s)" />
+      <${Row} l="M5 Max / M4 Max" v="1.8× / 1.5×" />
+      <${Note} c=${C.draft}>${EXPLAIN.draft.b}<//>
+    <//>
+    <${Sec} t="The odd numbers">
+      <${Note} c=${C.head}>${EXPLAIN.oddments.b}<//>
+      <${Note} c=${C.head}>${EXPLAIN.softcap.b}<//>
+    <//>
+    <${Sec} t="Distribution">
+      <${PB} l="52 dense layers" v=${LAYERS.filter((l) => l.t === "lm").reduce((a, l) => a + l.tp, 0)} mx=${TOTAL_P} c=${C.local} />
+      <${PB} l="Embed + LM head" v=${EMBED[0].pM + HEAD[1].pM} mx=${TOTAL_P} c=${C.embed} />
+      <${PB} l="Vision + projector" v=${VIS_P} mx=${TOTAL_P} c=${C.vis} />
+    <//>
+    <${Note} c=${C.accent}>
+      Click any slab to unfold its weight tensors — the vision tower, patch base and projector cap on the right unfold too. ◆ left spine = the 13 NoPE global-attention layers (every 4th). Dashed purple taps feed the DFlash drafter. The base slab is the text embedding; the crown is the LM head.
+    <//>
+  </div>`;
+}
+
+/* ---- stylesheet -------------------------------------------------------------- */
+const CSS = `
+  * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+  button { font-family: inherit; cursor: pointer; }
+  button:focus-visible { outline: 2px solid ${C.accent}; outline-offset: 2px; }
+
+  .stage { flex: 1; position: relative; cursor: crosshair; touch-action: none; overflow: hidden;
+    background: radial-gradient(1100px 700px at 18% -10%, #101c3855 0%, transparent 60%),
+                radial-gradient(900px 600px at 95% 30%, #0c241a44 0%, transparent 60%), ${T.bg}; }
+  .stage canvas { display: block; }
+
+  .overlay { position: absolute; inset: 0; pointer-events: none; z-index: 5; overflow: hidden; }
+  .ink-lbl { position: absolute; top: 0; left: 0; will-change: transform, opacity; white-space: nowrap;
+    font-family: ${T.mono}; text-shadow: 0 1px 6px #000000e0, 0 0 2px #000; line-height: 1.3; }
+  .ink-lbl-a { font-size: 12px; font-weight: 700; letter-spacing: 0.3px; }
+  .ink-lbl-b { font-size: 10.5px; color: ${T.mut}; }
+
+  .tip { position: absolute; top: 0; left: 0; z-index: 8; pointer-events: none; opacity: 0;
+    transition: opacity 120ms ease; background: #0C1122ee; border: 1px solid ${T.line};
+    border-radius: 10px; padding: 9px 12px; max-width: 236px; backdrop-filter: blur(8px);
+    box-shadow: 0 8px 28px #00000080; }
+  .tip.big { max-width: 344px; border-color: #FFFFFF22; padding: 11px 14px; }
+  .tip-name { font-family: ${T.serif}; font-style: italic; font-size: 14.5px; font-weight: 600; }
+  .tip-sub { font-family: ${T.mono}; font-size: 11px; color: ${T.mut}; margin-top: 3px; }
+  .tip-body { display: none; font-family: ${T.mono}; font-size: 11.5px; color: #C6CBD9;
+    line-height: 1.68; margin-top: 8px; padding-top: 8px; border-top: 1px solid #FFFFFF14;
+    white-space: normal; }
+
+  .hud { position: absolute; z-index: 10; }
+  .brand { top: 16px; left: 16px; pointer-events: none; user-select: none; }
+  .brand-eyebrow { font-size: 10px; letter-spacing: 4px; text-transform: uppercase; color: ${C.accent}; }
+  .brand-word { font-family: ${T.serif}; font-style: italic; font-weight: 600; font-size: 34px; color: #fff;
+    line-height: 1.05; margin: 2px 0 4px -1px; text-shadow: 0 0 34px ${C.accent}66; }
+  .brand-sub { font-size: 11px; color: ${T.mut}; line-height: 1.7; }
+
+  .prec-wrap { top: 14px; left: 50%; transform: translateX(-50%); text-align: center; }
+  .prec { display: inline-flex; background: #0B0F1Cdd; border: 1px solid ${T.line}; border-radius: 10px;
+    overflow: hidden; backdrop-filter: blur(8px); }
+  .prec button { border: none; padding: 8px 16px; font-family: ${T.mono}; font-size: 12.5px; font-weight: 700; letter-spacing: 1px; }
+  .prec button b { font-size: 10px; font-weight: 400; opacity: 0.75; margin-left: 7px; }
+  .prec-repo { font-size: 10.5px; margin-top: 5px; opacity: 0.85; }
+
+  .controls { top: 14px; right: 14px; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+  .tbtn { display: inline-flex; align-items: center; gap: 7px; border: 1px solid; border-radius: 8px;
+    padding: 6px 12px; font-family: ${T.mono}; font-size: 12px; letter-spacing: 0.5px; }
+  .iconb { width: 34px; height: 34px; border-radius: 10px; border: 1px solid ${T.line}; background: #0B0F1Cdd;
+    color: ${T.mut}; font-size: 15px; backdrop-filter: blur(8px); }
+  .popover { background: #0C1122f2; border: 1px solid ${T.line}; border-radius: 12px; padding: 12px;
+    display: flex; flex-direction: column; gap: 6px; box-shadow: 0 12px 40px #000000a0; backdrop-filter: blur(10px); }
+  .pop-h { font-family: ${T.serif}; font-style: italic; font-size: 14px; color: #fff; margin-bottom: 2px; }
+  .pop-b { font-size: 11.5px; color: ${T.mut}; line-height: 1.9; }
+
+  .stats { bottom: 16px; left: 16px; display: flex; gap: 8px; flex-wrap: wrap; max-width: 62%; pointer-events: none; }
+
+  .rail { width: 46px; background: #04060C; border-right: 1px solid ${T.line}; display: flex;
+    flex-direction: column; flex-shrink: 0; }
+  .rail-cap { font-size: 9px; letter-spacing: 2px; color: ${T.faint}; text-align: center; padding: 8px 0; }
+  .rail-row { border-radius: 2px; margin: 1px 0; cursor: pointer; min-height: 2px; transition: background 80ms linear; }
+
+  .side { width: 396px; background: ${T.panel}; border-left: 1px solid ${T.line}; display: flex;
+    flex-direction: column; overflow: hidden; flex-shrink: 0; }
+  .side-h { padding: 14px 18px 12px; border-bottom: 1px solid ${T.line}; display: flex;
+    justify-content: space-between; align-items: center; gap: 10px; }
+  .side-body { flex: 1; overflow-y: auto; padding: 0 18px 18px; }
+  .side-f { border-top: 1px solid ${T.line}; padding: 10px 18px; }
+  .eyebrow { font-size: 10px; letter-spacing: 3px; text-transform: uppercase; color: ${C.accent}; margin-bottom: 3px; }
+  .chip { font-family: ${T.mono}; font-style: normal; font-size: 10px; border: 1px solid; border-radius: 5px;
+    padding: 1.5px 6px; margin-left: 8px; vertical-align: 2px; letter-spacing: 0.5px; }
+  .navb { width: 30px; height: 30px; border-radius: 8px; border: 1px solid ${T.line}; background: #FFFFFF08;
+    color: ${T.mut}; font-size: 13px; flex-shrink: 0; }
+  .navb:hover { color: #fff; border-color: ${C.accent}66; }
+
+  .wrow { display: flex; align-items: center; gap: 9px; padding: 6px 4px; border-bottom: 1px solid #FFFFFF06; border-radius: 4px; }
+  .wdot { width: 8px; height: 8px; border-radius: 3px; flex-shrink: 0; }
+  .wname { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wshape { display: flex; align-items: center; gap: 7px; font-size: 11px; color: ${T.mut}; font-weight: 600; }
+  .wtag { font-style: normal; font-size: 9.5px; border: 1px solid; border-radius: 4px; padding: 0 4px; }
+  .wp { display: block; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .wb { display: block; font-size: 10.5px; color: ${T.faint}; font-variant-numeric: tabular-nums; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  .legit { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: ${T.mut}; }
+  .legit i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; background: ${T.panel}f5;
+    border-top: 1px solid ${T.line}; border-radius: 18px 18px 0 0; backdrop-filter: blur(12px);
+    box-shadow: 0 -12px 40px #000000a0; transition: max-height 260ms ease; max-height: 68px; overflow: hidden;
+    display: flex; flex-direction: column; }
+  .sheet.open { max-height: 62vh; }
+  .sheet-h { padding: 6px 16px 12px; flex-shrink: 0; cursor: pointer; }
+  .grab { width: 40px; height: 4px; border-radius: 4px; background: #FFFFFF26; margin: 6px auto 8px; }
+  .sheet-body { overflow-y: auto; padding: 0 16px 22px; -webkit-overflow-scrolling: touch; }
+
+  .side-body::-webkit-scrollbar, .sheet-body::-webkit-scrollbar { width: 8px; }
+  .side-body::-webkit-scrollbar-thumb, .sheet-body::-webkit-scrollbar-thumb { background: #FFFFFF14; border-radius: 4px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sheet { transition: none; } .tip { transition: none; }
+  }
+  @media (max-width: 480px) {
+    .brand-word { font-size: 26px; }
+    .prec button { padding: 7px 11px; font-size: 11.5px; }
+    .prec button b { display: none; }
+  }
+`;
+
+/* ---- mount ---- */
+render(html`<${App} />`, document.getElementById("root"));
+</script>
+</body>
+</html>
